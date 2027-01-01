@@ -1,13 +1,21 @@
 name: Reusable CI
 
 # One shared CI workflow for every LogLens repo (§4.5 "CI consistency").
-# Callers select their language; the job runs the right lint + test + (Go) race detector.
+# Callers select their language; the job runs the right lint, tests and (Go) race detector,
+# then a secret scan.
+#
 # Usage from a repo:
 #   jobs:
 #     ci:
 #       uses: LoglensAI/.github/.github/workflows/reusable-ci.yml@main
 #       with:
-#         language: go        # go | python | node | none
+#         language: node                  # go | python | node | none
+#         siblings: loglens-licensing     # optional: LoglensAI repos checked out next to this one
+#       secrets:
+#         siblings-token: ${{ secrets.LOGLENS_CI_TOKEN }}   # needed when a sibling is private
+#
+# The calling repo is checked out at $GITHUB_WORKSPACE/<repo name>, and each sibling at
+# $GITHUB_WORKSPACE/<sibling>, so "../<sibling>" paths work exactly as on a developer machine.
 
 on:
   workflow_call:
@@ -17,46 +25,111 @@ on:
         required: true
         type: string
       working-directory:
-        description: "Subdirectory to run in (default repo root)"
+        description: "Subdirectory of the calling repo to run in (default: its root)"
         required: false
         type: string
         default: "."
+      siblings:
+        description: "Space-separated LoglensAI repositories to check out next to this one"
+        required: false
+        type: string
+        default: ""
+      go-race-timeout:
+        description: "Timeout for the Go race-detector run (go test -timeout)"
+        required: false
+        type: string
+        default: "30m"
+      node-version:
+        description: "Node.js major version (22 is the supported LTS line)"
+        required: false
+        type: string
+        default: "22"
+      python-version:
+        description: "Python version"
+        required: false
+        type: string
+        default: "3.12"
+    secrets:
+      siblings-token:
+        description: "Read-only token for private sibling repositories"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  RUFF_VERSION: "0.17.8"
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     defaults:
       run:
-        working-directory: ${{ inputs.working-directory }}
+        working-directory: ${{ github.event.repository.name }}/${{ inputs.working-directory }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+
+      - name: Check out sibling repositories
+        if: inputs.siblings != ''
+        working-directory: .
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+          TOKEN: ${{ secrets.siblings-token }}
+        run: |
+          set -eu
+          for repo in $SIBLINGS; do
+            case "$repo" in
+              *[!A-Za-z0-9._-]* | "" | .*) echo "::error::invalid sibling name: $repo"; exit 1 ;;
+            esac
+            auth=""
+            if [ -n "$TOKEN" ]; then
+              auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+              echo "::add-mask::$auth"
+            fi
+            if ! git -c http.extraheader="$auth" clone --quiet --depth 1 "https://github.com/LoglensAI/$repo.git" "$GITHUB_WORKSPACE/$repo"; then
+              echo "::error::could not check out LoglensAI/$repo; for a private repo pass a read-only token as secrets.siblings-token"
+              exit 1
+            fi
+            echo "checked out LoglensAI/$repo at $(git -C "$GITHUB_WORKSPACE/$repo" rev-parse --short HEAD)"
+          done
 
       # ---- Go ----
       - name: Set up Go
         if: inputs.language == 'go'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.24"
+          go-version-file: ${{ github.event.repository.name }}/${{ inputs.working-directory }}/go.mod
+          cache-dependency-path: ${{ github.event.repository.name }}/${{ inputs.working-directory }}/go.sum
       - name: Go vet
         if: inputs.language == 'go'
         run: go vet ./...
       - name: Go test (race)
         if: inputs.language == 'go'
-        run: go test -race -count=1 ./...
+        env:
+          RACE_TIMEOUT: ${{ inputs.go-race-timeout }}
+        run: go test -race -count=1 -timeout "$RACE_TIMEOUT" ./...
 
       # ---- Python ----
       - name: Set up Python
         if: inputs.language == 'python'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
-          cache: pip
+          python-version: ${{ inputs.python-version }}
       - name: Install (dev)
         if: inputs.language == 'python'
-        run: pip install -e ".[dev]" || pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f pyproject.toml ]; then pip install -e ".[dev]"; else pip install -r requirements.txt; fi
+          pip install "ruff==${RUFF_VERSION}" pytest
       - name: Ruff
         if: inputs.language == 'python'
-        run: ruff check . || true
+        run: ruff check .
       - name: Pytest
         if: inputs.language == 'python'
         run: pytest -q
@@ -64,21 +137,48 @@ jobs:
       # ---- Node / TypeScript ----
       - name: Set up Node
         if: inputs.language == 'node'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: ${{ inputs.node-version }}
           cache: npm
-      - name: Install
+          cache-dependency-path: ${{ github.event.repository.name }}/${{ inputs.working-directory }}/package-lock.json
+      - name: Install (exactly the lockfile)
         if: inputs.language == 'node'
-        run: npm ci || npm install
-      - name: Lint + build
+        run: npm ci --no-audit --no-fund
+      - name: Lint
         if: inputs.language == 'node'
-        run: npm run lint --if-present && npm run build --if-present
+        run: npm run lint --if-present
+      - name: Test
+        if: inputs.language == 'node'
+        run: npm test --if-present
+      - name: Build
+        if: inputs.language == 'node'
+        run: npm run build --if-present
 
       # ---- Secret scan (all repos) ----
-      - name: Guard against committed secrets
+      # gitleaks' default rules minus "generic-api-key" (it flags our public keys and signed test
+      # vectors). Real credentials (cloud keys, GitHub and Slack tokens, private keys, JWTs, ...) are
+      # still caught by name. A repo can keep its own .gitleaks.toml, or list reviewed findings in
+      # .gitleaksignore. Locally: gitleaks dir . --config <this config>
+      - name: Secret scan (gitleaks, pinned and checksum-verified)
         run: |
-          if git grep -nE 'BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|ghp_[A-Za-z0-9]{36}' -- . ':(exclude).github/**' > /tmp/secrets.txt; then
-            echo "::error:: possible secret committed"; cat /tmp/secrets.txt; exit 1
+          set -eu
+          tmp="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$tmp"
+          curl -fsSL -o "$tmp/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $tmp/gl.tgz" | sha256sum -c -
+          tar xzf "$tmp/gl.tgz" -C "$tmp" gitleaks
+          cfg=.gitleaks.toml
+          if [ ! -f "$cfg" ]; then
+            cfg="$tmp/shared.toml"
+            cat > "$cfg" <<'TOML'
+          [extend]
+          useDefault = true
+          disabledRules = ["generic-api-key"]
+
+          [allowlist]
+          description = "Documented example credentials used in tests"
+          regexes = ['AKIAIOSFODNN7EXAMPLE', 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY']
+          TOML
           fi
-          echo "no obvious secrets found"
+          "$tmp/gitleaks" dir . --no-banner --redact --config "$cfg"
