@@ -61,6 +61,8 @@ env:
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
   RUFF_VERSION: "0.17.8"
+  # The project folder without a "." part: the setup actions refuse "repo/./package-lock.json".
+  PROJECT: ${{ inputs.working-directory == '.' && github.event.repository.name || format('{0}/{1}', github.event.repository.name, inputs.working-directory) }}
 
 jobs:
   ci:
@@ -104,8 +106,8 @@ jobs:
         if: inputs.language == 'go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: ${{ github.event.repository.name }}/${{ inputs.working-directory }}/go.mod
-          cache-dependency-path: ${{ github.event.repository.name }}/${{ inputs.working-directory }}/go.sum
+          go-version-file: ${{ env.PROJECT }}/go.mod
+          cache-dependency-path: ${{ env.PROJECT }}/go.sum
       - name: Go vet
         if: inputs.language == 'go'
         run: go vet ./...
@@ -141,7 +143,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
-          cache-dependency-path: ${{ github.event.repository.name }}/${{ inputs.working-directory }}/package-lock.json
+          cache-dependency-path: ${{ env.PROJECT }}/package-lock.json
       - name: Install (exactly the lockfile)
         if: inputs.language == 'node'
         run: npm ci --no-audit --no-fund
